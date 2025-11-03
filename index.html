@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Smart Accident Prediction Dashboard (Real‐Data Based)</title>
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    body {
+      font-family: "Poppins", sans-serif;
+      background: linear-gradient(to bottom right, #a2d2ff, #bde0fe);
+      margin: 0;
+      text-align: center;
+      color: #333;
+    }
+    header {
+      background: #0077b6; color: white; padding: 15px; font-size: 22px;
+    }
+    .dashboard {
+      padding: 20px;
+    }
+    input, button {
+      padding: 10px; margin: 5px; border-radius: 8px; border: 1px solid #90e0ef;
+      font-size: 15px;
+    }
+    button {
+      background: #0077b6; color: white; cursor: pointer; transition: 0.3s;
+    }
+    button:hover {
+      background: #00b4d8;
+    }
+    #map {
+      width: 90%; height: 400px; margin: 15px auto; border-radius: 12px;
+      box-shadow: 0 0 10px rgba(0,0,0,0.2);
+    }
+    #results {
+      width: 90%; max-width: 600px; background: rgba(255,255,255,0.95);
+      border-radius: 12px; padding: 20px; margin: 20px auto;
+      box-shadow: 0 0 10px rgba(0,0,0,0.1);
+      text-align: left;
+    }
+    #riskBar {
+      width: 100%; background: #ddd; border-radius: 10px; overflow: hidden;
+      margin-top: 10px; height: 25px;
+    }
+    #riskFill {
+      height: 25px; width: 0%; background: green; border-radius: 10px;
+      transition: width 1s, background 1s;
+    }
+    #infoBox {
+      margin-top: 10px; font-size: 14px; background: rgba(255,255,255,0.9);
+      padding: 10px; border-radius: 10px;
+      box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+      display: inline-block;
+    }
+  </style>
+</head>
+<body>
+
+  <header>🚗 Smart Accident Prediction & Live Monitoring Dashboard</header>
+
+  <div class="dashboard">
+    <input type="text" id="current" placeholder="Enter current location">
+    <input type="text" id="destination" placeholder="Enter destination">
+    <button onclick="analyzeRoute()">Start Analysis</button>
+  </div>
+
+  <div id="map"></div>
+
+  <div id="results">
+    <h2>Route Analysis</h2>
+    <p id="routeDetails">Enter locations above to begin...</p>
+    <p id="condDetails"></p>
+    <div id="riskBar"><div id="riskFill"></div></div>
+  </div>
+
+  <div id="infoBox">📍 Waiting for user input …</div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const map = L.map('map').setView([20.5937, 78.9629], 5);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '© OpenStreetMap contributors'
+    }).addTo(map);
+
+    let startMarker, destMarker, routeLine;
+
+    const routeDetails = document.getElementById('routeDetails');
+    const condDetails = document.getElementById('condDetails');
+    const riskFill = document.getElementById('riskFill');
+    const infoBox = document.getElementById('infoBox');
+
+    async function geocode(place) {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(place)}`);
+      const data = await res.json();
+      if (!data || data.length === 0) return null;
+      return [parseFloat(data[0].lat), parseFloat(data[0].lon)];
+    }
+
+    async function getRouteGeoJSON(startCoords, destCoords) {
+      // Using OSRM public endpoint for quick routing (for production you may use a dedicated key/service)
+      const url = `https://router.project-osrm.org/route/v1/driving/${startCoords[1]},${startCoords[0]};${destCoords[1]},${destCoords[0]}?overview=full&geometries=geojson`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!data.routes || !data.routes.length) return null;
+      return data.routes[0].geometry;
+    }
+
+    async function queryOverpass(bbox) {
+      // Query to find highways under construction or traffic:status=congested within bbox
+      const query = `
+        [out:json][timeout:30];
+        (
+          way["highway"="construction"](${bbox});
+          way["traffic:status"="congested"](${bbox});
+          node["traffic:status"="congested"](${bbox});
+        );
+        out body;
+        >;
+        out skel qt;
+      `;
+      const res = await fetch('https://overpass-api.de/api/interpreter', {
+        method: 'POST',
+        body: query
+      });
+      return await res.json();
+    }
+
+    function computeRisk(conditions, speed) {
+      // Basic risk model: start with speed factor then add for real conditions
+      let risk = 0;
+      if (speed > 80) risk += 30;
+      if (speed > 100) risk += 20;
+
+      if (conditions.construction > 0) risk += 30;
+      if (conditions.congestion > 0) risk += 25;
+
+      // clamp
+      if (risk > 100) risk = 100;
+      return risk;
+    }
+
+    async function analyzeRoute() {
+      const current = document.getElementById("current").value.trim();
+      const destination = document.getElementById("destination").value.trim();
+      if (!current || !destination) {
+        alert("Please enter both current and destination locations!");
+        return;
+      }
+
+      routeDetails.textContent = "🔍 Locating…";
+      condDetails.textContent = "";
+      riskFill.style.width = "0%";
+
+      const startCoords = await geocode(current);
+      const destCoords = await geocode(destination);
+      if (!startCoords || !destCoords) {
+        alert("Unable to locate one of the places.");
+        return;
+      }
+
+      if (startMarker) map.removeLayer(startMarker);
+      if (destMarker) map.removeLayer(destMarker);
+      if (routeLine) map.removeLayer(routeLine);
+
+      startMarker = L.marker(startCoords).addTo(map).bindPopup("Start: " + current).openPopup();
+      destMarker = L.marker(destCoords).addTo(map).bindPopup("Destination: " + destination);
+
+      const geojson = await getRouteGeoJSON(startCoords, destCoords);
+      if (!geojson) {
+        alert("Could not fetch route.");
+        return;
+      }
+      routeLine = L.geoJSON(geojson, { color: "blue", weight: 5 }).addTo(map);
+      map.fitBounds(routeLine.getBounds());
+
+      // compute bounding box for Overpass query (little margin)
+      const lats = [startCoords[0], destCoords[0]];
+      const lons = [startCoords[1], destCoords[1]];
+      const south = Math.min(...lats) - 0.05;
+      const north = Math.max(...lats) + 0.05;
+      const west = Math.min(...lons) - 0.05;
+      const east = Math.max(...lons) + 0.05;
+      const bbox = `${south},${west},${north},${east}`;
+
+      const overpassData = await queryOverpass(bbox);
+
+      // analyse results
+      let constructionCount = 0;
+      let congestionCount = 0;
+      if (overpassData && overpassData.elements) {
+        overpassData.elements.forEach(el => {
+          if (el.tags) {
+            if (el.tags.highway === "construction") constructionCount++;
+            if (el.tags["traffic:status"] === "congested") congestionCount++;
+          }
+        });
+      }
+
+      // Simulate a speed value (you can replace with real‐time input)
+      const speed = Math.floor(Math.random() * 120);
+
+      const risk = computeRisk({construction: constructionCount, congestion: congestionCount}, speed);
+
+      routeDetails.innerHTML = `<strong>From:</strong> ${current}<br><strong>To:</strong> ${destination}<br><strong>Estimated Speed:</strong> ${speed} km/h`;
+      condDetails.innerHTML = `<strong>Detected construction segments:</strong> ${constructionCount}<br><strong>Detected congested segments:</strong> ${congestionCount}`;
+
+      let color = "green";
+      if (risk > 70) color = "red";
+      else if (risk > 40) color = "orange";
+      riskFill.style.width = risk + "%";
+      riskFill.style.background = color;
+
+      infoBox.innerHTML = `📍 Risk Level: ${risk}%`;
+
+      if (risk > 60) {
+        const msg = new SpeechSynthesisUtterance("Warning! High accident risk detected on your route. Please slow down or choose alternate route.");
+        window.speechSynthesis.speak(msg);
+      }
+    }
+  </script>
+
+</body>
+</html>
